@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>System Design Document - Online Auction Platform</title>
+  <style>
+    body {
+      font-family: 'Calibri', 'Segoe UI', Arial, sans-serif;
+      line-height: 1.6;
+      color: #1a1a1a;
+      max-width: 850px;
+      margin: 40px auto;
+      padding: 40px;
+      background: #fff;
+      box-shadow: 0 0 20px rgba(0,0,0,0.08);
+      border-radius: 8px;
+    }
+    h1 {
+      font-size: 26pt;
+      color: #1b365d;
+      border-bottom: 2px solid #1b365d;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      text-align: center;
+    }
+    .author-block {
+      text-align: center;
+      font-size: 11pt;
+      color: #555;
+      margin-bottom: 30px;
+    }
+    h2 {
+      font-size: 16pt;
+      color: #2b547e;
+      margin-top: 28px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid #e0e0e0;
+      padding-bottom: 4px;
+    }
+    h3 {
+      font-size: 13pt;
+      color: #333;
+      margin-top: 20px;
+      margin-bottom: 8px;
+    }
+    p, li {
+      font-size: 11pt;
+      text-align: justify;
+    }
+    ul {
+      margin-top: 5px;
+      margin-bottom: 15px;
+      padding-left: 25px;
+    }
+    .code-block {
+      background: #f4f6f9;
+      border-left: 4px solid #2b547e;
+      padding: 12px 16px;
+      font-family: 'Consolas', 'Courier New', monospace;
+      font-size: 10pt;
+      margin: 15px 0;
+      white-space: pre-wrap;
+      border-radius: 4px;
+    }
+    .highlight-box {
+      background: #eef5fc;
+      border: 1px solid #b8d5f2;
+      border-radius: 6px;
+      padding: 15px;
+      margin: 15px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 20px 0;
+    }
+    th, td {
+      border: 1px solid #d0d7de;
+      padding: 8px 12px;
+      text-align: left;
+      font-size: 10.5pt;
+    }
+    th {
+      background-color: #f2f5f8;
+      color: #1b365d;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>System Architecture & Design Document</h1>
+  <div class="author-block">
+    <strong>Project:</strong> Single-Item High-Concurrency Online Auction Platform<br>
+    <strong>Author:</strong> Samanvitha K (samanvithak1@gmail.com)<br>
+    <strong>Status:</strong> Day 1 Design Specification & Architecture<br>
+    <strong>Date:</strong> August 2026
+  </div>
+
+  <h2>1. Problem Understanding & Architectural Goals</h2>
+  <p>
+    The primary goal of this assignment is to design and implement a single-item online auction engine capable of handling high-concurrency bidding without race conditions, outbid anomalies, or double-winner scenarios.
+  </p>
+  
+  <div class="highlight-box">
+    <strong>The Core Concurrency Challenge:</strong><br>
+    Suppose an item's current highest bid is <strong>₹650</strong>. User A and User B submit a new bid of <strong>₹700</strong> at almost the exact same millisecond. Under high concurrency, an un-isolated database query might allow both bids to pass validation, declaring both users winners or creating corrupt bid history.
+    <br><br>
+    <strong>Engineered Outcome:</strong> Exactly <strong>ONE</strong> bid must succeed (HTTP 201 Created), exactly <strong>ONE</strong> bid must fail (HTTP 409 Conflict), the final database state must be <strong>₹700</strong>, and under no circumstances can both become winners.
+  </div>
+
+  <h2>2. Database Row Locking Solution (SELECT ... FOR UPDATE)</h2>
+  <p>
+    To achieve absolute transactional correctness, we utilize PostgreSQL explicit row-level locking. The entire bidding workflow is wrapped inside an atomic PostgreSQL ACID transaction:
+  </p>
+
+  <div class="code-block">
+BEGIN;
+
+SELECT id, item_name, highest_bid, highest_bidder_id, end_time, status
+FROM auctions
+WHERE id = $1
+FOR UPDATE;
+
+-- Transaction Logic (Evaluated strictly inside row lock):
+-- 1. Check status === 'ACTIVE' (Rollback if ended/cancelled)
+-- 2. Check current_timestamp < end_time (Rollback if expired)
+-- 3. Check new_bid_amount > current_highest_bid (Rollback if <=)
+-- 4. INSERT INTO bids (auction_id, user_id, amount) VALUES ($1, $2, $3);
+-- 5. UPDATE auctions SET highest_bid = $1, highest_bidder_id = $2 WHERE id = $3;
+
+COMMIT;
+  </div>
+
+  <p>
+    <strong>Execution Mechanics:</strong> When User A ($t_0$) and User B ($t_0 + 1\text{ms}$) bid simultaneously, User A's transaction acquires the row lock first. PostgreSQL forces User B's connection to wait. User A reads ₹650, validates $700 > 650$, updates the table, and commits. When User B unblocks, User B reads the updated row state (₹700). User B's validation check ($700 > 700$) fails, issuing a <code>ROLLBACK</code> and returning HTTP 409 Conflict.
+  </p>
+
+  <h2>3. Source of Truth: PostgreSQL vs Redis</h2>
+  <p>
+    <strong>PostgreSQL 16</strong> is our single, immutable transactional Source of Truth. 
+    <strong>Redis 7</strong> is used strictly for read caching (5-second TTL on <code>GET /api/auctions/:id</code>), edge distributed locking, and rate limiting (20 bids/min per IP). Redis is <strong>NEVER</strong> used to determine bid validity or auction expiry. If Redis is down or experiences a cache miss, PostgreSQL row locks maintain 100% data correctness.
+  </p>
+
+  <h2>4. Database Schemas</h2>
+  
+  <h3>PostgreSQL Schema (Primary Relational Store)</h3>
+  <ul>
+    <li><strong>users:</strong> <code>id</code> UUID (PK), <code>name</code> VARCHAR(100), <code>email</code> VARCHAR(255) UNIQUE, <code>password_hash</code> VARCHAR(255), <code>created_at</code> TIMESTAMPTZ</li>
+    <li><strong>auctions:</strong> <code>id</code> UUID (PK), <code>item_name</code> VARCHAR(255), <code>description</code> TEXT, <code>starting_price</code> NUMERIC(12,2), <code>highest_bid</code> NUMERIC(12,2), <code>highest_bidder_id</code> UUID (FK), <code>start_time</code> TIMESTAMPTZ, <code>end_time</code> TIMESTAMPTZ, <code>status</code> VARCHAR(20)</li>
+    <li><strong>bids:</strong> <code>id</code> UUID (PK), <code>auction_id</code> UUID (FK), <code>user_id</code> UUID (FK), <code>amount</code> NUMERIC(12,2), <code>created_at</code> TIMESTAMPTZ</li>
+  </ul>
+
+  <h3>MongoDB Schema (Secondary Audit Store)</h3>
+  <ul>
+    <li><strong>activity_logs:</strong> <code>userId</code> String, <code>auctionId</code> String, <code>action</code> String (BID_PLACED, BID_REJECTED_OUTBID, BID_REJECTED_EXPIRED, USER_LOGIN), <code>metadata</code> Object, <code>timestamp</code> Date</li>
+  </ul>
+
+  <h2>5. Security & API Design</h2>
+  <ul>
+    <li><strong>Password Security:</strong> Passwords hashed with <code>bcrypt</code> (10 salt rounds).</li>
+    <li><strong>Authentication:</strong> HMAC-SHA256 JWT tokens for protected endpoints.</li>
+    <li><strong>Security Headers:</strong> Express protected by <code>helmet()</code> and CORS restrictions.</li>
+    <li><strong>Injection Defense:</strong> All database queries use parameterized SQL (<code>$1</code>, <code>$2</code>).</li>
+    <li><strong>Rate Limiting:</strong> Enforces limit of 20 bid attempts per minute per IP address.</li>
+  </ul>
+
+  <h2>6. Trade-offs & Future Improvements</h2>
+  <p>
+    Using PostgreSQL row locking prioritizes 100% data consistency over infinite write throughput. During massive traffic spikes, database lock queues can form; our Redis edge lock helps flatten these queue spikes. For future iterations, WebSockets or Server-Sent Events (SSE) can be integrated to push realtime bid updates instantly to all connected clients.
+  </p>
+
+</body>
+</html>
